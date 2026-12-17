@@ -1,0 +1,404 @@
+import { Hono } from "hono";
+import { z } from "zod";
+import { eq } from "drizzle-orm";
+import { checks } from "./schema";
+import { createSchema, deadline, duration, patchSchema } from "./monitor";
+import type { Action } from "./monitor";
+import {
+  act,
+  Conflict,
+  create,
+  database,
+  get,
+  history,
+  list,
+  patch,
+  summary,
+  view,
+  zone,
+} from "./store";
+import type { Check, Env } from "./store";
+import { deliverOne, handleTelegram } from "./telegram";
+
+type Bindings = { Bindings: Env };
+const app = new Hono<Bindings>();
+const encoder = new TextEncoder();
+const uuid = z.uuid();
+const mutationNames = [
+  "pause",
+  "resume",
+  "mute",
+  "unmute",
+  "ack",
+  "rotate",
+] as const;
+
+async function secretEquals(
+  expected: string | undefined,
+  supplied: string | undefined,
+) {
+  if (!expected || !supplied) return false;
+  const [a, b] = await Promise.all(
+    [expected, supplied].map((value) =>
+      crypto.subtle.digest("SHA-256", encoder.encode(value)),
+    ),
+  );
+  const left = new Uint8Array(a);
+  const right = new Uint8Array(b);
+  let difference = 0;
+  for (let index = 0; index < left.length; index++)
+    difference |= left[index] ^ right[index];
+  return difference === 0;
+}
+
+class RequestError extends Error {
+  constructor(
+    public readonly status: 400 | 404 | 413,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+async function body(request: Request, limit: number) {
+  if (!request.body) return new Uint8Array();
+  const reader = request.body.getReader();
+  const buffer = new Uint8Array(limit);
+  let used = 0;
+  try {
+    for (
+      let chunk = await reader.read();
+      !chunk.done;
+      chunk = await reader.read()
+    ) {
+      if (chunk.value.length + used > limit) {
+        await reader.cancel();
+        throw new RequestError(413, "Request body is too large.");
+      }
+      buffer.set(chunk.value, used);
+      used += chunk.value.length;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return buffer.subarray(0, used);
+}
+
+async function json(request: Request) {
+  const bytes = await body(request, 32_768);
+  try {
+    return JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    ) as unknown;
+  } catch {
+    throw new RequestError(400, "Expected a valid JSON request body.");
+  }
+}
+
+function pingUrl(request: Request, check: Check) {
+  return new URL(`/ping/${check.pingKey}`, request.url).href;
+}
+
+async function bestEffortDelivery(env: Env) {
+  try {
+    await deliverOne(env, Date.now());
+  } catch {
+    console.error(
+      "Telegram delivery could not complete. Pending messages will be retried.",
+    );
+  }
+}
+
+app.use("*", async (c, next) => {
+  c.header("Cache-Control", "no-store");
+  await next();
+});
+
+const management = new Hono<Bindings>();
+management.use("*", async (c, next) => {
+  if (
+    !(await secretEquals(
+      c.env.MANAGEMENT_API_KEY,
+      c.req.header("Authorization")?.match(/^Bearer (.+)$/i)?.[1],
+    ))
+  ) {
+    c.header("WWW-Authenticate", "Bearer");
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  await next();
+});
+management.get("/status", async (c) => c.json(summary(await list(c.env))));
+management.get("/checks", async (c) =>
+  c.json({ items: (await list(c.env)).map(view) }),
+);
+management.post("/checks", async (c) => {
+  const { paused, ...config } = createSchema.parse(await json(c.req.raw));
+  validateSchedule(c.env, config);
+  const check = await create(c.env, config, paused, Date.now());
+  c.header("Location", `/api/v1/checks/${check.id}`);
+  return c.json({ ...view(check), ping_url: pingUrl(c.req.raw, check) }, 201);
+});
+management.get("/checks/:id", async (c) => {
+  const check = await get(c.env, { id: c.req.param("id") });
+  if (!check) return c.json({ error: "Check not found" }, 404);
+  return c.json({ ...view(check), ping_url: pingUrl(c.req.raw, check) });
+});
+management.patch("/checks/:id", async (c) => {
+  const change = patchSchema.parse(await json(c.req.raw));
+  const check = await get(c.env, { id: c.req.param("id") });
+  if (!check) return c.json({ error: "Check not found" }, 404);
+  validateSchedule(c.env, { ...check.config, ...change });
+  const updated = await patch(c.env, check.id, change, Date.now());
+  return updated
+    ? c.json(view(updated))
+    : c.json({ error: "Check not found" }, 404);
+});
+management.delete("/checks/:id", async (c) => {
+  const deleted = await database(c.env)
+    .delete(checks)
+    .where(eq(checks.id, c.req.param("id")))
+    .returning({ id: checks.id });
+  return deleted.length
+    ? c.body(null, 204)
+    : c.json({ error: "Check not found" }, 404);
+});
+management.get("/checks/:id/history", async (c) => {
+  const id = c.req.param("id");
+  if (!(await get(c.env, { id })))
+    return c.json({ error: "Check not found" }, 404);
+  const query = z
+    .object({
+      limit: z.coerce.number().int().min(1).max(100).default(25),
+      before: z.coerce.number().int().safe().positive().optional(),
+    })
+    .parse(c.req.query());
+  const rows = await history(c.env, id, query.limit + 1, query.before);
+  const items = rows.slice(0, query.limit);
+  return c.json({
+    items,
+    next_before: rows.length > query.limit ? items.at(-1)?.id : null,
+  });
+});
+for (const name of mutationNames) {
+  management.post(`/checks/:id/${name}`, async (c) => {
+    const id = c.req.param("id");
+    if (name === "rotate") {
+      const [check] = await database(c.env)
+        .update(checks)
+        .set({ pingKey: crypto.randomUUID(), revision: crypto.randomUUID() })
+        .where(eq(checks.id, id))
+        .returning();
+      if (!check) return c.json({ error: "Check not found" }, 404);
+      return c.json({ ...view(check), ping_url: pingUrl(c.req.raw, check) });
+    }
+    const action: Action =
+      name === "mute"
+        ? {
+            kind: name,
+            ...z
+              .strictObject({ seconds: duration })
+              .parse(await json(c.req.raw)),
+          }
+        : { kind: name };
+    const result = await act(c.env, { id }, action, Date.now());
+    if (result.result !== "ok")
+      return c.json({ error: "Check not found" }, 404);
+    if (name === "unmute") c.executionCtx.waitUntil(bestEffortDelivery(c.env));
+    return c.json(view(result.check));
+  });
+}
+app.route("/api/v1", management);
+
+function validateSchedule(env: Env, config: Check["config"]) {
+  try {
+    deadline(config, Date.now(), zone(env));
+  } catch {
+    throw new RequestError(
+      400,
+      "Invalid schedule, time zone or cron expression with no future run.",
+    );
+  }
+}
+
+app.post("/ping/:key/:signal?", async (c) => {
+  const key = c.req.param("key");
+  if (!uuid.safeParse(key).success)
+    return c.json({ error: "Check not found" }, 404);
+  const signal = c.req.param("signal");
+  let action: Action;
+  if (!signal || signal === "0") {
+    action = { kind: "success" };
+  } else if (signal === "start") {
+    action = { kind: "start" };
+  } else if (
+    signal === "fail" ||
+    (/^[1-9]\d{0,2}$/.test(signal) && Number(signal) <= 255)
+  ) {
+    const bytes = await body(c.req.raw, 4096);
+    let message: string;
+    try {
+      message = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      throw new RequestError(400, "Diagnostics must be UTF-8 plain text.");
+    }
+    action = {
+      kind: "failure",
+      exit_code: signal === "fail" ? undefined : Number(signal),
+      message: message || undefined,
+    };
+  } else {
+    return c.json({ error: "Unknown ping signal" }, 404);
+  }
+  const result = await act(c.env, { pingKey: key }, action, Date.now());
+  if (result.result !== "ok") return c.json({ error: "Check not found" }, 404);
+  if (action.kind !== "start")
+    c.executionCtx.waitUntil(bestEffortDelivery(c.env));
+  return c.body(null, 204);
+});
+app.all("/ping/*", (c) => {
+  c.header("Allow", "POST");
+  return c.req.method === "HEAD"
+    ? c.body(null, 405)
+    : c.json({ error: "Use POST for pings." }, 405);
+});
+
+app.post("/telegram/webhook", async (c) => {
+  if (
+    !(await secretEquals(
+      c.env.TELEGRAM_WEBHOOK_SECRET,
+      c.req.header("X-Telegram-Bot-Api-Secret-Token"),
+    ))
+  ) {
+    return c.json({ error: "Unauthorized" }, 401);
+  }
+  const update = z
+    .object({
+      update_id: z.number().int(),
+      message: z
+        .object({
+          from: z
+            .object({ id: z.number().int(), is_bot: z.boolean().optional() })
+            .optional(),
+          sender_chat: z.unknown().optional(),
+          chat: z.object({ id: z.number().int(), type: z.string() }),
+          text: z.string().optional(),
+        })
+        .optional(),
+      callback_query: z
+        .object({
+          id: z.string(),
+          from: z.object({
+            id: z.number().int(),
+            is_bot: z.boolean().optional(),
+          }),
+          message: z
+            .object({
+              chat: z.object({ id: z.number().int(), type: z.string() }),
+            })
+            .optional(),
+          data: z.string().optional(),
+        })
+        .optional(),
+    })
+    .parse(await json(c.req.raw));
+  await handleTelegram(c.env, update, Date.now());
+  c.executionCtx.waitUntil(bestEffortDelivery(c.env));
+  return c.body(null, 204);
+});
+
+app.onError((error, c) => {
+  if (error instanceof RequestError)
+    return c.json({ error: error.message }, error.status);
+  if (error instanceof z.ZodError)
+    return c.json(
+      {
+        error: "Invalid request",
+        issues: error.issues.map((issue) => ({
+          path: issue.path,
+          message: issue.message,
+        })),
+      },
+      400,
+    );
+  const cause =
+    error.cause instanceof Error ? error.cause.message : error.message;
+  if (
+    error instanceof Conflict ||
+    /UNIQUE constraint failed: checks\.name/.test(cause)
+  ) {
+    return c.json(
+      {
+        error:
+          error instanceof Conflict
+            ? error.message
+            : "Check name already exists",
+      },
+      409,
+    );
+  }
+  console.error("Healthpusher request failed.", error.name);
+  return c.json({ error: "Internal server error" }, 500);
+});
+app.notFound((c) => c.json({ error: "Route not found" }, 404));
+
+export async function scan(env: Env, now: number) {
+  // Process snapshots sequentially. A ping that wins a concurrent update forces the scan to re-read the check.
+  let queries = 1;
+  for (const check of await list(env)) {
+    try {
+      const result = await act(
+        env,
+        { id: check.id },
+        { kind: "tick" },
+        now,
+        {},
+        check,
+      );
+      if (result.result === "ok") queries += result.queries;
+    } catch (error) {
+      queries += 12;
+      console.error(
+        "Scheduled check failed.",
+        check.id,
+        error instanceof Error ? error.name : "Unknown",
+      );
+    }
+  }
+  return queries;
+}
+
+async function prune(env: Env, now: number) {
+  const cutoff = now - 90 * 86_400_000;
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM events WHERE at < ?").bind(cutoff),
+    env.DB.prepare("DELETE FROM outbox WHERE at < ?").bind(cutoff),
+    env.DB.prepare("DELETE FROM telegram_updates WHERE at < ?").bind(
+      now - 7 * 86_400_000,
+    ),
+  ]);
+}
+
+export default {
+  fetch: app.fetch,
+  async scheduled(controller, env) {
+    // Scan time reflects execution time, including any delay between the trigger and the invocation.
+    let queries = await scan(env, Date.now());
+    if (
+      new Date(controller.scheduledTime).getUTCMinutes() === 0 &&
+      queries <= 40
+    ) {
+      await prune(env, Date.now());
+      queries += 3;
+    }
+    // A delivery uses up to seven statements. Reserve space below the 50-query free-plan limit.
+    const deliveryBudget = Math.max(
+      0,
+      Math.min(5, Math.floor((48 - queries) / 7)),
+    );
+    for (let slot = 0; slot < deliveryBudget; slot++) {
+      if (!(await deliverOne(env, Date.now()))) break;
+      if (slot + 1 < deliveryBudget)
+        await new Promise((resolve) => setTimeout(resolve, 3200));
+    }
+  },
+} satisfies ExportedHandler<Env>;

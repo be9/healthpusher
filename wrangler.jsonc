@@ -1,0 +1,19 @@
+{
+  "name": "healthpusher",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-03-01",
+  "triggers": { "crons": ["* * * * *"] },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "healthpusher",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations",
+    },
+  ],
+  "vars": {
+    "DEFAULT_TIMEZONE": "UTC",
+    "DEFAULT_TELEGRAM_CHAT_ID": "",
+    "TELEGRAM_USER_IDS": "",
+  },
+}

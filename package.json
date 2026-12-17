@@ -1,0 +1,32 @@
+{
+  "name": "healthpusher",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy",
+    "check": "tsc --noEmit",
+    "test": "vitest run",
+    "db:generate": "drizzle-kit generate",
+    "db:local": "wrangler d1 migrations apply DB --local",
+    "db:remote": "wrangler d1 migrations apply DB --remote",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "dependencies": {
+    "croner": "11.1.0",
+    "drizzle-orm": "0.45.4",
+    "hono": "5.0.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.12.1",
+    "@cloudflare/workers-types": "5.20261216.1",
+    "@types/node": "26.6.12",
+    "drizzle-kit": "0.31.11",
+    "prettier": "3.10.3",
+    "typescript": "7.0.2",
+    "vitest": "4.1.12",
+    "wrangler": "4.175.0"
+  }
+}

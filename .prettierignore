@@ -1,0 +1,8 @@
+# Build artifacts, local configuration, and generated files
+node_modules/
+.wrangler/
+.dev.vars*
+.env*
+coverage/
+package-lock.json
+migrations/
