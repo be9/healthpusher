@@ -7,6 +7,7 @@ import {
 } from "drizzle-orm/sqlite-core";
 import type { Config, State } from "./monitor";
 
+/** Stores check configuration, runtime state, the secret ping key, and the revision used to guard concurrent writes. */
 export const checks = sqliteTable("checks", {
   id: text().primaryKey().notNull(),
   name: text().notNull().unique(),
@@ -16,6 +17,7 @@ export const checks = sqliteTable("checks", {
   revision: text().notNull(),
 });
 
+/** Stores per-check history. Indexes support pagination by event ID and expiration by age. */
 export const events = sqliteTable(
   "events",
   {
@@ -33,6 +35,7 @@ export const events = sqliteTable(
   ],
 );
 
+/** Stores notification work until it is sent, failed, or cancelled. A claim and due time let the Worker retry abandoned sends. */
 export const outbox = sqliteTable(
   "outbox",
   {
@@ -59,6 +62,7 @@ export const outbox = sqliteTable(
   ],
 );
 
+/** Records handled Telegram update IDs to prevent webhook retries from applying the same operator action twice. */
 export const telegramUpdates = sqliteTable(
   "telegram_updates",
   {
@@ -69,6 +73,7 @@ export const telegramUpdates = sqliteTable(
   (table) => [index("telegram_updates_at").on(table.at)],
 );
 
+/** Stores each Telegram chat’s next allowed send time and coordinates concurrent senders. */
 export const chatLimits = sqliteTable("chat_limits", {
   chat: text().primaryKey().notNull(),
   next: integer().notNull(),

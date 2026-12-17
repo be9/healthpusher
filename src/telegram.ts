@@ -12,20 +12,25 @@ import {
 import type { Check, Env } from "./store";
 import type { Action } from "./monitor";
 
+/** Distinguishes successful Bot API calls from retryable and permanent failures and carries Telegram’s requested retry delay. */
 interface SendResult {
   ok: boolean;
   retry_after?: number;
   permanent?: boolean;
 }
 
+/** An injectable Bot API caller used by production code and test doubles. */
 export type TelegramCall = (
   method: string,
   payload: Record<string, unknown>,
 ) => Promise<SendResult>;
 
+/** Creates a Telegram Bot API client with a request timeout and normalized delivery results. */
 export function telegramApi(env: Env): TelegramCall {
   return async (method, payload) => {
-    if (!env.TELEGRAM_BOT_TOKEN) return { ok: false };
+    if (!env.TELEGRAM_BOT_TOKEN) {
+      return { ok: false };
+    }
     try {
       const response = await fetch(
         `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`,
@@ -51,6 +56,7 @@ export function telegramApi(env: Env): TelegramCall {
   };
 }
 
+/** A deliverable notification joined with its check, destination chat, and any pending recovery. */
 interface Pending {
   id: number;
   check_id: string;
@@ -64,9 +70,11 @@ interface Pending {
   recovered_at: number | null;
 }
 
+/** Formats a Unix millisecond timestamp in the deployment’s time zone, falling back to UTC for an invalid setting. */
 function time(env: Env, value: unknown) {
-  if (typeof value !== "number" || !Number.isFinite(value))
+  if (typeof value !== "number" || !Number.isFinite(value)) {
     return "Unavailable";
+  }
   const options = {
     day: "numeric",
     month: "short",
@@ -83,7 +91,9 @@ function time(env: Env, value: unknown) {
       timeZone: zone(env),
     }).format(value);
   } catch (error) {
-    if (!(error instanceof RangeError)) throw error;
+    if (!(error instanceof RangeError)) {
+      throw error;
+    }
     return new Intl.DateTimeFormat("en-GB", {
       ...options,
       timeZone: "UTC",
@@ -91,6 +101,7 @@ function time(env: Env, value: unknown) {
   }
 }
 
+/** Escapes dynamic text before it is embedded in Telegram HTML. */
 function escapeHtml(value: string) {
   return value
     .replaceAll("&", "&amp;")
@@ -98,13 +109,17 @@ function escapeHtml(value: string) {
     .replaceAll(">", "&gt;");
 }
 
+/** Formats one labeled line with a bold label and an escaped value. */
 function field(label: string, value: string) {
   return `<b>${label}</b> · ${escapeHtml(value)}`;
 }
 
+/** Renders elapsed milliseconds as a compact duration that distinguishes subsecond events. */
 function duration(milliseconds: number) {
   const seconds = Math.floor(Math.max(0, milliseconds) / 1000);
-  if (seconds === 0) return "<1s";
+  if (seconds === 0) {
+    return "<1s";
+  }
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor((seconds % 3600) / 60);
   return [
@@ -116,12 +131,14 @@ function duration(milliseconds: number) {
     .join(" ");
 }
 
+/** Truncates diagnostics to leave room for alert details within Telegram’s message limit. */
 function preview(value: string) {
   // Leave room for metadata in Telegram's 4096-character message limit.
   const text = value.slice(0, 900).replace(/[\uD800-\uDBFF]$/, "");
   return value.length > text.length ? text + "…" : text;
 }
 
+/** Builds the Telegram payload for a failure, reminder, or recovery. Combines an undelivered failure and its pending recovery into one summary. */
 function render(env: Env, row: Pending) {
   const detail = JSON.parse(row.detail) as Record<string, unknown>;
   const reasons: Record<string, string> = {
@@ -142,8 +159,9 @@ function render(env: Env, row: Pending) {
       field("Recovered at", time(env, recovered)),
       field("Downtime", duration(recovered - Number(detail.since))),
     ];
-    if (row.recovery !== null)
+    if (row.recovery !== null) {
       lines.push("", "<i>The initial alert was delayed.</i>");
+    }
     return { text: lines.join("\n"), parse_mode: "HTML" };
   }
   const lines = [
@@ -165,10 +183,12 @@ function render(env: Env, row: Pending) {
       ),
     );
   }
-  if (typeof detail.duration_ms === "number")
+  if (typeof detail.duration_ms === "number") {
     lines.push(field("Runtime", duration(detail.duration_ms)));
-  if (typeof detail.exit_code === "number")
+  }
+  if (typeof detail.exit_code === "number") {
     lines.push(field("Exit code", String(detail.exit_code)));
+  }
   if (typeof detail.message === "string" && detail.message.trim()) {
     lines.push(
       "",
@@ -194,6 +214,7 @@ function render(env: Env, row: Pending) {
   };
 }
 
+/** Claims and attempts one due notification. Respects per-chat spacing and incident order, backs off retryable failures, and records the outcome. */
 export async function deliverOne(
   env: Env,
   now: number,
@@ -224,7 +245,9 @@ export async function deliverOne(
       now,
     )
     .first<Pending>();
-  if (!row) return false;
+  if (!row) {
+    return false;
+  }
   const claim = crypto.randomUUID();
   const spacing = row.chat.startsWith("-") ? 3100 : 1100;
   const [reservation, rowClaim] = await env.DB.batch([
@@ -251,7 +274,9 @@ export async function deliverOne(
       WHERE id = ? AND changes() = 1`,
     ).bind(claim, now + 30_000, row.id),
   ]);
-  if (!reservation.meta.changes || !rowClaim.meta.changes) return false;
+  if (!reservation.meta.changes || !rowClaim.meta.changes) {
+    return false;
+  }
   const result = row.chat
     ? await send("sendMessage", { chat_id: row.chat, ...render(env, row) })
     : { ok: false, permanent: true };
@@ -313,8 +338,11 @@ export async function deliverOne(
   return true;
 }
 
+/** The Telegram sender fields used to authorize command and button actions. */
 type User = { id: number; is_bot?: boolean };
+/** The Telegram conversation fields used to scope access and replies. */
 type Chat = { id: number; type: string };
+/** The subset of a Telegram webhook update consumed by commands and inline buttons. */
 type Update = {
   update_id?: number;
   message?: { from?: User; sender_chat?: unknown; chat?: Chat; text?: string };
@@ -335,6 +363,7 @@ const help = [
   "/ack check — stop incident reminders",
 ].join("\n");
 
+/** Renders one check’s status, last success, and applicable heartbeat or runtime deadline. */
 function details(env: Env, check: Check) {
   const data = view(check);
   const statuses = {
@@ -367,14 +396,18 @@ function details(env: Env, check: Check) {
   return lines.join("\n");
 }
 
+/** Parses a mute duration expressed in minutes, hours, or days into bounded seconds. */
 function durationSeconds(input: string) {
   const match = /^(\d+)([mhd])$/.exec(input);
-  if (!match) return null;
+  if (!match) {
+    return null;
+  }
   const seconds =
     Number(match[1]) * ({ m: 60, h: 3600, d: 86400 }[match[2]] ?? 0);
   return seconds > 0 && seconds <= 31_536_000 ? seconds : null;
 }
 
+/** Authorizes and routes Telegram commands and button presses. Group commands are limited to checks routed to that group. */
 export async function handleTelegram(
   env: Env,
   update: Update,
@@ -395,20 +428,26 @@ export async function handleTelegram(
     message?.sender_chat ||
     !allowed.has(String(sender.id))
   ) {
-    if (callback)
+    if (callback) {
       await send("answerCallbackQuery", {
         callback_query_id: callback.id,
         text: "Access denied",
       });
+    }
     return;
   }
-  if (!["private", "group", "supergroup"].includes(chat.type)) return;
+  if (!["private", "group", "supergroup"].includes(chat.type)) {
+    return;
+  }
   const chatId = String(chat.id);
   const scope = chat.type === "private" ? undefined : chatId;
+  /** Sends a bounded plain-text reply to the chat that issued the command. */
   const reply = (text: string) =>
     send("sendMessage", { chat_id: chatId, text: text.slice(0, 3900) });
+  /** Sends a reply whose dynamic fields have already been escaped for Telegram HTML. */
   const replyWithFormatting = (text: string) =>
     send("sendMessage", { chat_id: chatId, text, parse_mode: "HTML" });
+  /** Acknowledges a button press with a callback response, or sends a plain-text command reply. */
   const answer = (text: string) =>
     callback
       ? send("answerCallbackQuery", { callback_query_id: callback.id, text })
@@ -439,7 +478,9 @@ export async function handleTelegram(
       await replyWithFormatting(details(env, check));
       return;
     }
-    if (!Number.isSafeInteger(update.update_id)) return;
+    if (!Number.isSafeInteger(update.update_id)) {
+      return;
+    }
     const action: Action =
       match[1] === "mute" ? { kind: "mute", seconds: 3600 } : { kind: "ack" };
     const result = await act(env, { id: check.id }, action, now, {
@@ -460,7 +501,9 @@ export async function handleTelegram(
   const match = /^\/([a-z]+)(?:@\w+)?(?:\s+(.*))?$/.exec(
     message?.text?.trim() ?? "",
   );
-  if (!match) return;
+  if (!match) {
+    return;
+  }
   const [, command, args = ""] = match;
   const [name, value, ...extra] = args.split(/\s+/);
   const accessible = (await list(env)).filter((check) =>
@@ -470,8 +513,9 @@ export async function handleTelegram(
     scope !== undefined &&
     !accessible.length &&
     scope !== env.DEFAULT_TELEGRAM_CHAT_ID
-  )
+  ) {
     return;
+  }
   if (command === "help") {
     await reply(help);
     return;
@@ -545,11 +589,14 @@ export async function handleTelegram(
     await reply(help);
     return;
   }
-  if (!Number.isSafeInteger(update.update_id)) return;
+  if (!Number.isSafeInteger(update.update_id)) {
+    return;
+  }
   const result = await act(env, { id: check.id }, action, now, {
     chat: scope,
     updateId: update.update_id,
   });
-  if (result.result === "ok")
+  if (result.result === "ok") {
     await replyWithFormatting(details(env, result.check));
+  }
 }

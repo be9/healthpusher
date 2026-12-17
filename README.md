@@ -17,7 +17,7 @@ npm test
 npm run dev
 ```
 
-Run `npm run format` to apply Prettier. GitHub Actions checks formatting and TypeScript and runs the Workers integration tests on pushes and pull requests.
+Run `npm run format` to add missing control-flow braces and apply Prettier. Run `npm run lint` to check braces with Biome. GitHub Actions checks braces, formatting, and TypeScript, and runs the Workers integration tests on pushes and pull requests.
 
 Set `MANAGEMENT_API_KEY` in the ignored `.dev.vars` file for local API requests. Automated tests run against local D1 and use a fake Telegram client for delivery assertions. To generate a migration after editing the Drizzle schema, run `npm run db:generate`. Commit the SQL and Drizzle metadata together.
 

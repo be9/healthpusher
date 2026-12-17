@@ -10,8 +10,9 @@
     "db:generate": "drizzle-kit generate",
     "db:local": "wrangler d1 migrations apply DB --local",
     "db:remote": "wrangler d1 migrations apply DB --remote",
-    "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format": "biome lint --only=style/useBlockStatements --write --unsafe . && prettier --write .",
+    "format:check": "npm run lint && prettier --check .",
+    "lint": "biome lint ."
   },
   "dependencies": {
     "croner": "11.1.0",
@@ -20,6 +21,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.11",
     "@cloudflare/vitest-plugin": "1.12.1",
     "@cloudflare/workers-types": "5.20261216.1",
     "@types/node": "26.6.12",

@@ -276,14 +276,17 @@ describe("Telegram", () => {
     );
     await scan(testEnv, epoch);
     const alerts = vi.fn().mockResolvedValue({ ok: true });
-    for (let i = 0; i < items.length; i++)
+    for (let i = 0; i < items.length; i++) {
       expect(await deliverOne(testEnv, epoch + i * 3200, alerts)).toBe(true);
-    for (const check of items)
+    }
+    for (const check of items) {
       await act(testEnv, check, { kind: "success" }, epoch + 50_000);
-    for (let i = 0; i < items.length; i++)
+    }
+    for (let i = 0; i < items.length; i++) {
       expect(await deliverOne(testEnv, epoch + 50_000 + i * 3200, alerts)).toBe(
         true,
       );
+    }
     expect(
       alerts.mock.calls
         .slice(0, 12)
@@ -395,10 +398,11 @@ describe("release checks", () => {
           .replace("{exit_code}", "0");
         const response = await request(path, method.toUpperCase());
         expect(response.status, `${method} ${pattern}`).not.toBe(405);
-        if (response.status === 404)
+        if (response.status === 404) {
           expect(await response.json()).not.toEqual({
             error: "Route not found",
           });
+        }
       }
     }
     expect((await get(testEnv, check))?.id).toBe(check.id);
