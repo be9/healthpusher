@@ -2,8 +2,8 @@ import { D1BudgetExceeded, D1CallBudget, runD1 } from "./d1-budget";
 import type { D1Call } from "./d1-budget";
 import { Hono } from "hono";
 import { z } from "zod";
-import { eq } from "drizzle-orm";
-import { checks } from "./schema";
+import { eq, lt } from "drizzle-orm";
+import { checks, events, outbox, telegramUpdates } from "./schema";
 import { createSchema, deadline, duration, patchSchema } from "./monitor";
 import type { Action } from "./monitor";
 import {
@@ -410,12 +410,13 @@ export async function scan(env: Env, now: number, call: D1Call = runD1) {
 /** Removes event and notification data older than 90 days and Telegram deduplication records older than seven days. */
 async function prune(env: Env, now: number) {
   const cutoff = now - 90 * 86_400_000;
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM events WHERE at < ?").bind(cutoff),
-    env.DB.prepare("DELETE FROM outbox WHERE at < ?").bind(cutoff),
-    env.DB.prepare("DELETE FROM telegram_updates WHERE at < ?").bind(
-      now - 7 * 86_400_000,
-    ),
+  const db = database(env);
+  await db.batch([
+    db.delete(events).where(lt(events.at, cutoff)),
+    db.delete(outbox).where(lt(outbox.at, cutoff)),
+    db
+      .delete(telegramUpdates)
+      .where(lt(telegramUpdates.at, now - 7 * 86_400_000)),
   ]);
 }
 

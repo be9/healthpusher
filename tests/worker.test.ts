@@ -471,6 +471,25 @@ it("bolds Telegram alert names and quotes diagnostics without interpreting marku
 });
 
 describe("scheduled D1 call budget", () => {
+  it("lets only one concurrent sender claim a Telegram notification", async () => {
+    const epoch = Date.now();
+    const check = await createCheck("concurrent-delivery");
+    await act(testEnv, check, { kind: "failure" }, epoch);
+    const send = vi.fn().mockResolvedValue({ ok: true });
+
+    const results = await Promise.all([
+      deliverOne(testEnv, epoch, send),
+      deliverOne(testEnv, epoch, send),
+    ]);
+
+    expect(results.sort()).toEqual([false, true]);
+    expect(send).toHaveBeenCalledTimes(1);
+    const entries = await history(testEnv, check.id, 10);
+    expect(
+      entries.filter((event) => event.kind === "notification_sent"),
+    ).toHaveLength(1);
+  });
+
   it("counts failed calls and stops before spending reserved capacity", async () => {
     const budget = new D1CallBudget(2);
     const call = budget.track(1);

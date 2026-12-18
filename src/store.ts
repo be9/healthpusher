@@ -1,8 +1,9 @@
 import { runD1 } from "./d1-budget";
 import type { D1Call } from "./d1-budget";
-import { and, desc, eq, lt } from "drizzle-orm";
+import { and, desc, eq, exists, lt, notExists, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
 import { drizzle } from "drizzle-orm/d1";
-import { checks, events } from "./schema";
+import { checks, events, outbox, telegramUpdates } from "./schema";
 import { deadline, initialState, status, transition } from "./monitor";
 import type { Action, Config } from "./monitor";
 
@@ -159,6 +160,15 @@ export async function act(
   snapshot?: Check,
   call: D1Call = runD1,
 ) {
+  const db = database(env);
+  const updateId = scope.updateId;
+  const priorUpdate =
+    updateId === undefined
+      ? undefined
+      : db
+          .select({ id: telegramUpdates.id })
+          .from(telegramUpdates)
+          .where(eq(telegramUpdates.id, updateId));
   for (let attempt = 0; attempt < 4; attempt++) {
     const current =
       attempt === 0 && snapshot
@@ -181,40 +191,53 @@ export async function act(
       return { result: "ok", check: current } as const;
     }
     const revision = crypto.randomUUID();
-    const guard = "EXISTS (SELECT 1 FROM checks WHERE id = ? AND revision = ?)";
-    const guarded = [current.id, revision];
-    const statements = [
-      env.DB.prepare(
-        `
-      UPDATE checks SET state = ?, revision = ? WHERE id = ? AND revision = ?
-      AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM telegram_updates WHERE id = ?))
-    `,
-      ).bind(
-        JSON.stringify(state),
-        revision,
-        current.id,
-        current.revision,
-        scope.updateId ?? null,
-        scope.updateId ?? null,
-      ),
+    const guard = and(eq(checks.id, current.id), eq(checks.revision, revision));
+    const wonUpdate = db.select({ id: checks.id }).from(checks).where(guard);
+    const updateCheck = db
+      .update(checks)
+      .set({ state, revision })
+      .where(
+        and(
+          eq(checks.id, current.id),
+          eq(checks.revision, current.revision),
+          priorUpdate && notExists(priorUpdate),
+        ),
+      );
+    const statements: [typeof updateCheck, ...BatchItem<"sqlite">[]] = [
+      updateCheck,
     ];
-    if (scope.updateId !== undefined) {
+    if (updateId !== undefined) {
       statements.push(
-        env.DB.prepare(
-          `INSERT INTO telegram_updates (id, at, revision) SELECT ?, ?, ? WHERE ${guard}`,
-        ).bind(scope.updateId, now, revision, ...guarded),
+        db.insert(telegramUpdates).select(
+          db
+            .select({
+              id: sql<number>`${updateId}`.as("id"),
+              at: sql<number>`${now}`.as("at"),
+              revision: checks.revision,
+            })
+            .from(checks)
+            .where(guard),
+        ),
       );
     }
 
-    // Write all events in one statement, conditional on this revision winning the update.
-    statements.push(
-      env.DB.prepare(
-        `
-      INSERT INTO events (check_id, at, kind, detail)
-      SELECT ?, ?, json_extract(value, '$.kind'), value -> '$.detail' FROM json_each(?) WHERE ${guard}
-    `,
-      ).bind(current.id, now, JSON.stringify(entries), ...guarded),
-    );
+    // Only the revision that won the update can write history or enqueue alerts.
+    for (const entry of entries) {
+      statements.push(
+        db.insert(events).select(
+          db
+            .select({
+              id: sql`null`.as("id"),
+              checkId: checks.id,
+              at: sql<number>`${now}`.as("at"),
+              kind: sql<string>`${entry.kind}`.as("kind"),
+              detail: sql`${JSON.stringify(entry.detail)}`.as("detail"),
+            })
+            .from(checks)
+            .where(guard),
+        ),
+      );
+    }
 
     const prior = current.state.incident;
     const newAlertAfterMute = notifications.some(
@@ -233,41 +256,50 @@ export async function act(
         action.kind === "pause" ||
         (action.kind === "success" && state.mutedUntil !== null);
       statements.push(
-        env.DB.prepare(
-          `
-        UPDATE outbox SET status = 'cancelled'
-        WHERE incident = ? AND status = 'pending' AND (? OR kind = 'reminder') AND ${guard}
-      `,
-        ).bind(prior.id, Number(cancelAll), ...guarded),
+        db
+          .update(outbox)
+          .set({ status: "cancelled" })
+          .where(
+            and(
+              eq(outbox.incident, prior.id),
+              eq(outbox.status, "pending"),
+              cancelAll ? undefined : eq(outbox.kind, "reminder"),
+              exists(wonUpdate),
+            ),
+          ),
       );
     }
 
-    if (notifications.length) {
+    for (const notification of notifications) {
       statements.push(
-        env.DB.prepare(
-          `
-        INSERT INTO outbox (check_id, incident, kind, at, due, status, detail)
-        SELECT ?, json_extract(value, '$.incident'), json_extract(value, '$.kind'),
-          ?, ?, 'pending', value -> '$.detail' FROM json_each(?) WHERE ${guard}
-      `,
-        ).bind(current.id, now, now, JSON.stringify(notifications), ...guarded),
+        db.insert(outbox).select(
+          db
+            .select({
+              id: sql`null`.as("id"),
+              checkId: checks.id,
+              incident: sql<string>`${notification.incident}`.as("incident"),
+              kind: sql`${notification.kind}`.as("kind"),
+              at: sql<number>`${now}`.as("at"),
+              due: sql<number>`${now}`.as("due"),
+              status: sql`'pending'`.as("status"),
+              attempts: sql<number>`0`.as("attempts"),
+              claim: sql`null`.as("claim"),
+              detail: sql`${JSON.stringify(notification.detail)}`.as("detail"),
+            })
+            .from(checks)
+            .where(guard),
+        ),
       );
     }
-    const [update] = await call(() => env.DB.batch(statements));
+
+    const [update] = await call(() => db.batch(statements));
     if (update.meta.changes) {
       return {
         result: "ok",
         check: { ...current, state, revision },
       } as const;
     }
-    if (
-      scope.updateId !== undefined &&
-      (await call(() =>
-        env.DB.prepare("SELECT id FROM telegram_updates WHERE id = ?")
-          .bind(scope.updateId)
-          .first(),
-      ))
-    ) {
+    if (priorUpdate && (await call(() => priorUpdate.get()))) {
       return { result: "duplicate" } as const;
     }
   }

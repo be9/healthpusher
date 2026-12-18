@@ -1,7 +1,11 @@
+import { and, eq, inArray, isNull, lt, lte, notExists, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/sqlite-core";
+import { chatLimits, checks, events, outbox } from "./schema";
 import { runD1 } from "./d1-budget";
 import type { D1Call } from "./d1-budget";
 import {
   act,
+  database,
   destination,
   get,
   history,
@@ -63,9 +67,9 @@ interface Pending {
   id: number;
   check_id: string;
   incident: string;
-  kind: "failure" | "reminder" | "recovery";
+  kind: typeof outbox.$inferSelect.kind;
   attempts: number;
-  detail: string;
+  detail: typeof outbox.$inferSelect.detail;
   name: string;
   chat: string;
   recovery: number | null;
@@ -142,7 +146,7 @@ function preview(value: string) {
 
 /** Builds the Telegram payload for a failure, reminder, or recovery. Combines an undelivered failure and its pending recovery into one summary. */
 function render(env: Env, row: Pending) {
-  const detail = JSON.parse(row.detail) as Record<string, unknown>;
+  const detail = row.detail;
   const reasons: Record<string, string> = {
     missed_heartbeat: "Missed heartbeat",
     execution_timeout: "Execution timed out",
@@ -223,61 +227,93 @@ export async function deliverOne(
   send = telegramApi(env),
   call: D1Call = runD1,
 ) {
-  const eligible = env.DB.prepare(
-    `
-    SELECT m.id, m.check_id, m.incident, m.kind, m.attempts, m.detail, c.name,
-      COALESCE(c.config ->> '$.telegram_chat_id', ?) AS chat,
-      r.id AS recovery, r.at AS recovered_at
-    FROM outbox m JOIN checks c ON c.id = m.check_id
-    LEFT JOIN outbox r ON m.kind = 'failure' AND r.incident = m.incident AND r.kind = 'recovery' AND r.status = 'pending'
-    LEFT JOIN chat_limits l ON l.chat = COALESCE(c.config ->> '$.telegram_chat_id', ?)
-    WHERE m.status IN ('pending', 'sending') AND m.due <= ?
-      AND c.state ->> '$.paused' = 0 AND c.state ->> '$.mutedUntil' IS NULL
-      AND COALESCE(l.next, 0) <= ?
-      AND NOT EXISTS (
-        SELECT 1 FROM outbox earlier WHERE earlier.incident = m.incident AND earlier.id < m.id
-          AND earlier.status IN ('pending', 'sending')
-      )
-    ORDER BY m.id LIMIT 1
-  `,
-  ).bind(
-    env.DEFAULT_TELEGRAM_CHAT_ID ?? "",
-    env.DEFAULT_TELEGRAM_CHAT_ID ?? "",
-    now,
-    now,
+  const db = database(env);
+  const recovery = alias(outbox, "recovery");
+  const earlier = alias(outbox, "earlier");
+  const chat = sql<string>`coalesce(${checks.config} ->> '$.telegram_chat_id', ${env.DEFAULT_TELEGRAM_CHAT_ID ?? ""})`;
+  const sendable = and(
+    inArray(outbox.status, ["pending", "sending"]),
+    lte(outbox.due, now),
+    eq(sql<number>`${checks.state} ->> '$.paused'`, 0),
+    isNull(sql`${checks.state} ->> '$.mutedUntil'`),
   );
-  const row = await call(() => eligible.first<Pending>());
+  const eligible = db
+    .select({
+      id: outbox.id,
+      check_id: outbox.checkId,
+      incident: outbox.incident,
+      kind: outbox.kind,
+      attempts: outbox.attempts,
+      detail: outbox.detail,
+      name: checks.name,
+      chat,
+      recovery: recovery.id,
+      recovered_at: recovery.at,
+    })
+    .from(outbox)
+    .innerJoin(checks, eq(checks.id, outbox.checkId))
+    .leftJoin(
+      recovery,
+      and(
+        eq(outbox.kind, "failure"),
+        eq(recovery.incident, outbox.incident),
+        eq(recovery.kind, "recovery"),
+        eq(recovery.status, "pending"),
+      ),
+    )
+    .leftJoin(chatLimits, eq(chatLimits.chat, chat))
+    .where(
+      and(
+        sendable,
+        lte(sql<number>`coalesce(${chatLimits.next}, 0)`, now),
+        notExists(
+          db
+            .select({ id: earlier.id })
+            .from(earlier)
+            .where(
+              and(
+                eq(earlier.incident, outbox.incident),
+                lt(earlier.id, outbox.id),
+                inArray(earlier.status, ["pending", "sending"]),
+              ),
+            ),
+        ),
+      ),
+    )
+    .orderBy(outbox.id)
+    .limit(1);
+  const row = await call(() => eligible.get());
   if (!row) {
     return false;
   }
   const claim = crypto.randomUUID();
   const spacing = row.chat.startsWith("-") ? 3100 : 1100;
-  const claimStatements = [
-    env.DB.prepare(
-      `INSERT INTO chat_limits (chat, next)
-      SELECT ?, ? WHERE EXISTS (
-        SELECT 1 FROM outbox o JOIN checks c ON c.id = o.check_id
-        WHERE o.id = ? AND o.status IN ('pending', 'sending') AND o.due <= ?
-          AND c.state ->> '$.mutedUntil' IS NULL AND c.state ->> '$.paused' = 0
-          AND COALESCE(c.config ->> '$.telegram_chat_id', ?) = ?
-      ) ON CONFLICT(chat) DO UPDATE SET next = excluded.next WHERE chat_limits.next <= ?
-    `,
-    ).bind(
-      row.chat,
-      now + 15_000,
-      row.id,
-      now,
-      env.DEFAULT_TELEGRAM_CHAT_ID ?? "",
-      row.chat,
-      now,
-    ),
-    env.DB.prepare(
-      `UPDATE outbox SET status = 'sending', claim = ?, due = ?
-      WHERE id = ? AND changes() = 1`,
-    ).bind(claim, now + 30_000, row.id),
-  ];
+  const reservedUntil = now + 15_000;
+  // SQLite changes() ties the outbox claim to the preceding successful chat reservation.
+  const previousWriteWon = eq(sql<number>`changes()`, 1);
+  const reserveChat = db
+    .insert(chatLimits)
+    .select(
+      db
+        .select({
+          chat: sql<string>`${row.chat}`.as("chat"),
+          next: sql<number>`${reservedUntil}`.as("next"),
+        })
+        .from(outbox)
+        .innerJoin(checks, eq(checks.id, outbox.checkId))
+        .where(and(eq(outbox.id, row.id), sendable, eq(chat, row.chat))),
+    )
+    .onConflictDoUpdate({
+      target: chatLimits.chat,
+      set: { next: reservedUntil },
+      setWhere: lte(chatLimits.next, now),
+    });
+  const claimMessage = db
+    .update(outbox)
+    .set({ status: "sending", claim, due: now + 30_000 })
+    .where(and(eq(outbox.id, row.id), previousWriteWon));
   const [reservation, rowClaim] = await call(() =>
-    env.DB.batch(claimStatements),
+    db.batch([reserveChat, claimMessage]),
   );
   if (!reservation.meta.changes || !rowClaim.meta.changes) {
     return false;
@@ -291,56 +327,64 @@ export async function deliverOne(
     : result.permanent
       ? "failed"
       : "pending";
-  const resultStatements = [
-    env.DB.prepare(
-      `
-      UPDATE outbox SET status = ?, due = ?, attempts = attempts + 1
-      WHERE id = ? AND claim = ?
-    `,
-    ).bind(
-      nextStatus,
-      now + 1000 * (result.retry_after ?? delay),
-      row.id,
-      claim,
-    ),
-    env.DB.prepare(
-      `
-      UPDATE outbox SET status = 'cancelled'
-      WHERE id = ? AND status = 'pending' AND ? AND changes() = 1
-    `,
-    ).bind(row.recovery, Number(result.ok)),
-    env.DB.prepare(
-      `
-      UPDATE chat_limits SET next = ? WHERE chat = ? AND next = ?
-    `,
-    ).bind(
-      Math.max(
+  const claimed = and(eq(outbox.id, row.id), eq(outbox.claim, claim));
+  const updateDelivery = db
+    .update(outbox)
+    .set({
+      status: nextStatus,
+      due: now + 1000 * (result.retry_after ?? delay),
+      attempts: sql`${outbox.attempts} + 1`,
+    })
+    .where(claimed);
+  const releaseChat = db
+    .update(chatLimits)
+    .set({
+      next: Math.max(
         now + spacing,
         Date.now(),
         result.retry_after ? now + result.retry_after * 1000 : 0,
       ),
-      row.chat,
-      now + 15_000,
-    ),
-    env.DB.prepare(
-      `
-      INSERT INTO events (check_id, at, kind, detail)
-      SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM outbox WHERE id = ? AND claim = ?)
-    `,
-    ).bind(
-      row.check_id,
-      now,
-      result.ok ? "notification_sent" : "notification_failed",
-      JSON.stringify({
-        type: row.recovery !== null ? "summary" : row.kind,
-        attempt: row.attempts + 1,
-        permanent: result.permanent ?? false,
-      }),
-      row.id,
-      claim,
-    ),
-  ];
-  await call(() => env.DB.batch(resultStatements));
+    })
+    .where(
+      and(eq(chatLimits.chat, row.chat), eq(chatLimits.next, reservedUntil)),
+    );
+  const recordDelivery = db.insert(events).select(
+    db
+      .select({
+        id: sql`null`.as("id"),
+        checkId: outbox.checkId,
+        at: sql<number>`${now}`.as("at"),
+        kind: sql<string>`${result.ok ? "notification_sent" : "notification_failed"}`.as(
+          "kind",
+        ),
+        detail: sql`${JSON.stringify({
+          type: row.recovery !== null ? "summary" : row.kind,
+          attempt: row.attempts + 1,
+          permanent: result.permanent ?? false,
+        })}`.as("detail"),
+      })
+      .from(outbox)
+      .where(claimed),
+  );
+
+  if (result.ok && row.recovery !== null) {
+    // When the summary sends successfully, suppress its separate recovery message.
+    const cancelRecovery = db
+      .update(outbox)
+      .set({ status: "cancelled" })
+      .where(
+        and(
+          eq(outbox.id, row.recovery),
+          eq(outbox.status, "pending"),
+          previousWriteWon,
+        ),
+      );
+    await call(() =>
+      db.batch([updateDelivery, cancelRecovery, releaseChat, recordDelivery]),
+    );
+  } else {
+    await call(() => db.batch([updateDelivery, releaseChat, recordDelivery]));
+  }
   return true;
 }
 
@@ -462,11 +506,17 @@ export async function handleTelegram(
   if (callback) {
     const match = /^(details|mute|ack):(\d+)$/.exec(callback.data ?? "");
     const row = match
-      ? await env.DB.prepare(
-          "SELECT check_id, incident FROM outbox WHERE id = ? AND kind = 'failure' AND status = 'sent'",
-        )
-          .bind(Number(match[2]))
-          .first<{ check_id: string; incident: string }>()
+      ? await database(env)
+          .select({ check_id: outbox.checkId, incident: outbox.incident })
+          .from(outbox)
+          .where(
+            and(
+              eq(outbox.id, Number(match[2])),
+              eq(outbox.kind, "failure"),
+              eq(outbox.status, "sent"),
+            ),
+          )
+          .get()
       : null;
     const check = row ? await get(env, { id: row.check_id }) : undefined;
     if (
