@@ -1,3 +1,5 @@
+import { runD1 } from "./d1-budget";
+import type { D1Call } from "./d1-budget";
 import {
   act,
   destination,
@@ -219,8 +221,9 @@ export async function deliverOne(
   env: Env,
   now: number,
   send = telegramApi(env),
+  call: D1Call = runD1,
 ) {
-  const row = await env.DB.prepare(
+  const eligible = env.DB.prepare(
     `
     SELECT m.id, m.check_id, m.incident, m.kind, m.attempts, m.detail, c.name,
       COALESCE(c.config ->> '$.telegram_chat_id', ?) AS chat,
@@ -237,20 +240,19 @@ export async function deliverOne(
       )
     ORDER BY m.id LIMIT 1
   `,
-  )
-    .bind(
-      env.DEFAULT_TELEGRAM_CHAT_ID ?? "",
-      env.DEFAULT_TELEGRAM_CHAT_ID ?? "",
-      now,
-      now,
-    )
-    .first<Pending>();
+  ).bind(
+    env.DEFAULT_TELEGRAM_CHAT_ID ?? "",
+    env.DEFAULT_TELEGRAM_CHAT_ID ?? "",
+    now,
+    now,
+  );
+  const row = await call(() => eligible.first<Pending>());
   if (!row) {
     return false;
   }
   const claim = crypto.randomUUID();
   const spacing = row.chat.startsWith("-") ? 3100 : 1100;
-  const [reservation, rowClaim] = await env.DB.batch([
+  const claimStatements = [
     env.DB.prepare(
       `INSERT INTO chat_limits (chat, next)
       SELECT ?, ? WHERE EXISTS (
@@ -273,7 +275,10 @@ export async function deliverOne(
       `UPDATE outbox SET status = 'sending', claim = ?, due = ?
       WHERE id = ? AND changes() = 1`,
     ).bind(claim, now + 30_000, row.id),
-  ]);
+  ];
+  const [reservation, rowClaim] = await call(() =>
+    env.DB.batch(claimStatements),
+  );
   if (!reservation.meta.changes || !rowClaim.meta.changes) {
     return false;
   }
@@ -286,7 +291,7 @@ export async function deliverOne(
     : result.permanent
       ? "failed"
       : "pending";
-  await env.DB.batch([
+  const resultStatements = [
     env.DB.prepare(
       `
       UPDATE outbox SET status = ?, due = ?, attempts = attempts + 1
@@ -334,7 +339,8 @@ export async function deliverOne(
       row.id,
       claim,
     ),
-  ]);
+  ];
+  await call(() => env.DB.batch(resultStatements));
   return true;
 }
 

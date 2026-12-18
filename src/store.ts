@@ -1,3 +1,5 @@
+import { runD1 } from "./d1-budget";
+import type { D1Call } from "./d1-budget";
 import { and, desc, eq, lt } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/d1";
 import { checks, events } from "./schema";
@@ -155,14 +157,13 @@ export async function act(
   now: number,
   scope: Scope = {},
   snapshot?: Check,
+  call: D1Call = runD1,
 ) {
-  let queries = 0;
   for (let attempt = 0; attempt < 4; attempt++) {
-    if (attempt > 0 || !snapshot) {
-      queries++;
-    }
     const current =
-      attempt === 0 && snapshot ? snapshot : await get(env, selector);
+      attempt === 0 && snapshot
+        ? snapshot
+        : await call(() => get(env, selector));
     if (!current || !visible(env, current, scope.chat)) {
       return { result: "missing" } as const;
     }
@@ -177,7 +178,7 @@ export async function act(
       zone(env),
     );
     if (entries.length === 0 && scope.updateId === undefined) {
-      return { result: "ok", check: current, queries } as const;
+      return { result: "ok", check: current } as const;
     }
     const revision = crypto.randomUUID();
     const guard = "EXISTS (SELECT 1 FROM checks WHERE id = ? AND revision = ?)";
@@ -252,20 +253,20 @@ export async function act(
         ).bind(current.id, now, now, JSON.stringify(notifications), ...guarded),
       );
     }
-    queries += statements.length;
-    const [update] = await env.DB.batch(statements);
+    const [update] = await call(() => env.DB.batch(statements));
     if (update.meta.changes) {
       return {
         result: "ok",
         check: { ...current, state, revision },
-        queries,
       } as const;
     }
     if (
       scope.updateId !== undefined &&
-      (await env.DB.prepare("SELECT id FROM telegram_updates WHERE id = ?")
-        .bind(scope.updateId)
-        .first())
+      (await call(() =>
+        env.DB.prepare("SELECT id FROM telegram_updates WHERE id = ?")
+          .bind(scope.updateId)
+          .first(),
+      ))
     ) {
       return { result: "duplicate" } as const;
     }

@@ -11,6 +11,7 @@ Use Node.js 22.12 or later and npm.
 ```sh
 npm ci
 npm run db:local
+npm run lint
 npm run format:check
 npm run check
 npm test

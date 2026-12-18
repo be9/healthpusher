@@ -1,3 +1,5 @@
+import { D1BudgetExceeded, D1CallBudget, runD1 } from "./d1-budget";
+import type { D1Call } from "./d1-budget";
 import { Hono } from "hono";
 import { z } from "zod";
 import { eq } from "drizzle-orm";
@@ -386,25 +388,16 @@ app.onError((error, c) => {
 /** Returns the same JSON error shape for URLs that match no route. */
 app.notFound((c) => c.json({ error: "Route not found" }, 404));
 
-/** Evaluates all checks at one timestamp and returns the D1 query cost used to budget notification delivery. */
-export async function scan(env: Env, now: number) {
+/** Evaluates checks at one timestamp until the scan uses its allotted D1 calls. */
+export async function scan(env: Env, now: number, call: D1Call = runD1) {
   // Process snapshots sequentially. A ping that wins a concurrent update forces the scan to re-read the check.
-  let queries = 1;
-  for (const check of await list(env)) {
+  for (const check of await call(() => list(env))) {
     try {
-      const result = await act(
-        env,
-        { id: check.id },
-        { kind: "tick" },
-        now,
-        {},
-        check,
-      );
-      if (result.result === "ok") {
-        queries += result.queries;
-      }
+      await act(env, { id: check.id }, { kind: "tick" }, now, {}, check, call);
     } catch (error) {
-      queries += 12;
+      if (error instanceof D1BudgetExceeded) {
+        break;
+      }
       console.error(
         "Scheduled check failed.",
         check.id,
@@ -412,7 +405,6 @@ export async function scan(env: Env, now: number) {
       );
     }
   }
-  return queries;
 }
 
 /** Removes event and notification data older than 90 days and Telegram deduplication records older than seven days. */
@@ -432,24 +424,30 @@ export default {
   /** Runs the minute scan, periodic retention cleanup, and as many notification sends as the remaining query budget allows. */
   async scheduled(controller, env) {
     // Scan time reflects execution time, including any delay between the trigger and the invocation.
-    let queries = await scan(env, Date.now());
+    // Keep two calls in reserve below the free plan’s 50-call limit.
+    const budget = new D1CallBudget(48);
+    // One delivery can use a selection and two batches. Reserve those calls during the scan.
+    const deliveryCalls = 3;
+    const maxDeliveries = 5;
+    await scan(env, Date.now(), budget.track(deliveryCalls));
+
     if (
       new Date(controller.scheduledTime).getUTCMinutes() === 0 &&
-      queries <= 40
+      budget.remaining > deliveryCalls
     ) {
-      await prune(env, Date.now());
-      queries += 3;
+      await budget.track(deliveryCalls)(() => prune(env, Date.now()));
     }
-    // A delivery uses up to seven statements. Reserve space below the 50-query free-plan limit.
-    const deliveryBudget = Math.max(
-      0,
-      Math.min(5, Math.floor((48 - queries) / 7)),
-    );
-    for (let slot = 0; slot < deliveryBudget; slot++) {
-      if (!(await deliverOne(env, Date.now()))) {
+
+    const call = budget.track();
+    for (
+      let slot = 0;
+      slot < maxDeliveries && budget.remaining >= deliveryCalls;
+      slot++
+    ) {
+      if (!(await deliverOne(env, Date.now(), undefined, call))) {
         break;
       }
-      if (slot + 1 < deliveryBudget) {
+      if (slot + 1 < maxDeliveries && budget.remaining >= deliveryCalls) {
         await new Promise((resolve) => setTimeout(resolve, 3200));
       }
     }

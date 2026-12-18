@@ -11,7 +11,7 @@
     "db:local": "wrangler d1 migrations apply DB --local",
     "db:remote": "wrangler d1 migrations apply DB --remote",
     "format": "biome lint --only=style/useBlockStatements --write --unsafe . && prettier --write .",
-    "format:check": "npm run lint && prettier --check .",
+    "format:check": "prettier --check .",
     "lint": "biome lint ."
   },
   "dependencies": {

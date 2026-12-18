@@ -1,3 +1,4 @@
+import { D1BudgetExceeded, D1CallBudget } from "../src/d1-budget";
 import {
   applyD1Migrations,
   createExecutionContext,
@@ -467,4 +468,69 @@ it("bolds Telegram alert names and quotes diagnostics without interpreting marku
   expect(send.mock.calls[0][1].text).toContain(
     "<blockquote>&lt;b&gt;disk &amp; cache&lt;/b&gt;</blockquote>",
   );
+});
+
+describe("scheduled D1 call budget", () => {
+  it("counts failed calls and stops before spending reserved capacity", async () => {
+    const budget = new D1CallBudget(2);
+    const call = budget.track(1);
+    const failed = vi.fn().mockRejectedValue(new Error("D1 unavailable"));
+    await expect(call(failed)).rejects.toThrow("D1 unavailable");
+    expect(budget.remaining).toBe(1);
+
+    const reserved = vi.fn().mockResolvedValue("delivered");
+    await expect(call(reserved)).rejects.toBeInstanceOf(D1BudgetExceeded);
+    expect(reserved).not.toHaveBeenCalled();
+    await expect(budget.track()(reserved)).resolves.toBe("delivered");
+    expect(budget.remaining).toBe(0);
+  });
+
+  it("counts each incident batch once and budgets five deliveries after a burst", async () => {
+    const epoch = Date.now();
+    const budget = new D1CallBudget(48);
+    const call = budget.track();
+    const send = vi.fn().mockResolvedValue({ ok: true });
+
+    await scan(testEnv, epoch, budget.track(3));
+    expect(budget.remaining).toBe(47);
+
+    await Promise.all(
+      Array.from({ length: 12 }, (_, i) => createCheck(`budget-job-${i}`)),
+    );
+    await scan(testEnv, epoch, budget.track(3));
+    expect(budget.remaining).toBe(34); // One list read and one batch per check.
+
+    for (let i = 0; i < 5; i++) {
+      expect(await deliverOne(testEnv, epoch + i * 3200, send, call)).toBe(
+        true,
+      );
+    }
+    expect(send).toHaveBeenCalledTimes(5);
+    expect(budget.remaining).toBe(19); // One selection and two batches per alert.
+  });
+
+  it("defers overflow checks while keeping enough calls to send a queued alert", async () => {
+    const epoch = Date.now();
+    const budget = new D1CallBudget(48);
+    await Promise.all(
+      Array.from({ length: 47 }, (_, i) => createCheck(`overflow-job-${i}`)),
+    );
+
+    await scan(testEnv, epoch, budget.track(3));
+    expect(budget.remaining).toBe(3);
+    const countIncidents = () =>
+      testEnv.DB.prepare(
+        "SELECT count(*) AS total FROM events WHERE kind = 'incident_opened'",
+      ).first("total");
+    expect(await countIncidents()).toBe(44);
+
+    const send = vi.fn().mockResolvedValue({ ok: true });
+    expect(await deliverOne(testEnv, epoch, send, budget.track())).toBe(true);
+    expect(budget.remaining).toBe(0);
+
+    const nextBudget = new D1CallBudget(48);
+    await scan(testEnv, epoch + 60_000, nextBudget.track(3));
+    expect(await countIncidents()).toBe(47);
+    expect(nextBudget.remaining).toBe(44);
+  });
 });
